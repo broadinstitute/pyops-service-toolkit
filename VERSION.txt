@@ -1,5 +1,7 @@
-12.23.1
-- Fix `TerraWorkspace.delete_workspace` returning `406 Not Acceptable`: a successful delete replies 202 with a plain-text message, so the request now sends `Accept: */*` instead of `application/json`
-
-12.23.0
-- Add `TDR.export_snapshot` to start an asynchronous snapshot export (`exportGsPaths`, `validatePrimaryKeyUniqueness` and `signUrls` are supported). Poll the returned job with `get_job_status` and read the result with `get_job_result`
+12.24.0
+- `Terra`, `TerraGroups` and `TerraWorkspace` now send Rawls and Sam calls to the environment selected with `env` (dev or prod). Previously these calls always went to prod, even with `env="dev"`. `TerraGroups` takes a new optional `env` argument (default `prod`), and `Terra` now raises `ValueError` for an `env` other than dev or prod, like `TerraWorkspace` already did
+- Add `TerraWorkspace.import_job` and `TerraWorkspace.get_import_job_status` to start and poll a Firecloud data import (`importJob`, e.g. `pfb` or `tdrexport`)
+- Add `Terra.get_user_info` (Sam `users/v2/self`, resolves a pet service account to its Terra user) and `Terra.get_snapshot_auth_domain` (a TDR snapshot's auth domain from Sam)
+- Add an optional `enhanced_bucket_logging` argument to `TerraWorkspace.create_workspace` (not sent unless set)
+- Add an optional `direct_to_rawls` argument to `TerraWorkspace.create_workspace` to send the create straight to Rawls instead of through Firecloud Orchestration (default unchanged)
+- `Token` now uses `google-auth` instead of the deprecated `oauth2client`. The constructor arguments, `get_token()` and `token_string` are unchanged; `Token.credentials` is now a `google-auth` credentials object. Scopes are applied to the same credentials as before (a service account key), not to a user login or a GCE VM. `oauth2client` stays a dependency for now so downstream code that imports it keeps working

@@ -1,11 +1,15 @@
 """Module for generating tokens for other module services."""
-import httplib2
 import pytz
 import logging
 import requests
 import os
 from typing import Optional, Union
 from datetime import datetime, timedelta
+
+import google.auth
+from google.auth.transport.requests import Request
+from google.auth import compute_engine
+from google.oauth2 import service_account
 
 
 class Token:
@@ -51,25 +55,29 @@ class Token:
 
         # Use service account if provided
         if service_account_json:
-            from oauth2client.service_account import ServiceAccountCredentials
-            self.credentials = ServiceAccountCredentials.from_json_keyfile_name(
+            self.credentials = service_account.Credentials.from_service_account_file(
                 service_account_json,
                 scopes=scopes
             )
         else:
-            # Fall back to application default credentials
-            from oauth2client.client import GoogleCredentials
-            self.credentials = GoogleCredentials.get_application_default()
-            self.credentials = self.credentials.create_scoped(scopes)
+            # Fall back to application default credentials. As with oauth2client before, the scopes are
+            # applied only to credentials that need them (e.g. a service account key in
+            # GOOGLE_APPLICATION_CREDENTIALS). A user login (gcloud auth application-default login) keeps
+            # the scopes it was granted, and a GCE / Terra notebook VM keeps the VM's scopes.
+            credentials, _ = google.auth.default()
+            if getattr(credentials, "requires_scopes", False) and not isinstance(
+                    credentials, compute_engine.Credentials):
+                credentials = credentials.with_scopes(scopes)  # type: ignore[attr-defined]
+            self.credentials = credentials
+            """@private"""
 
     def _get_gcp_token(self) -> Union[str, None]:
         # Refresh token if it has not been set or if it is expired or close to expiry
         if not self.token_string or not self.expiry or self.expiry < datetime.now(pytz.UTC) + timedelta(minutes=5):
-            http = httplib2.Http()
-            self.credentials.refresh(http)
-            self.token_string = self.credentials.get_access_token().access_token
-            # Set expiry to use UTC since google uses that timezone
-            self.expiry = self.credentials.token_expiry.replace(tzinfo=pytz.UTC)  # type: ignore[union-attr]
+            self.credentials.refresh(Request())
+            self.token_string = self.credentials.token
+            # google-auth reports expiry as a naive UTC datetime; make it timezone-aware
+            self.expiry = self.credentials.expiry.replace(tzinfo=pytz.UTC)  # type: ignore[union-attr]
             # Convert expiry time to EST for logging
             est_expiry = self.expiry.astimezone(pytz.timezone("US/Eastern"))  # type: ignore[union-attr]
             logging.info(f"New token expires at {est_expiry} EST")

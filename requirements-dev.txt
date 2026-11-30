@@ -11,7 +11,6 @@ google-cloud-storage==3.14.1
 google-cloud-bigquery
 google-api-python-client
 google-cloud-secret-manager
-oauth2client
 numpy
 pandas
 gspread
