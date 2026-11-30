@@ -1,3 +1,4 @@
+import json
 import re
 import pytest
 import unittest
@@ -5,7 +6,9 @@ import responses
 from unittest.mock import MagicMock, mock_open, patch
 
 from ops_utils.request_util import RunRequest
-from ops_utils.terra_util import TerraWorkspace, Terra, TerraGroups, RAWLS_LINK, SAM_LINK
+from ops_utils.terra_util import (
+    TerraWorkspace, Terra, TerraGroups, RAWLS_LINK, SAM_LINK, RAWLS_DEV_LINK, SAM_DEV_LINK, TERRA_PROD_LINK
+)
 
 mock_token = MagicMock()
 request_util = RunRequest(token=mock_token)
@@ -310,3 +313,111 @@ class TestTerraWorkspaceMethods(unittest.TestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual(results[0]["results"], [{"id": "entity1"}])
         self.assertEqual(results[1]["results"], [{"id": "entity2"}])
+
+
+class TestEnvironmentLinks(unittest.TestCase):
+    """Rawls and Sam calls follow the selected environment (previously they always went to prod)."""
+
+    def test_dev_terra_uses_dev_rawls_and_sam(self):
+        request_util = MagicMock()
+        terra = Terra(request_util=request_util, env="dev")
+        terra.fetch_accessible_workspaces(fields=None)
+        terra.get_user_info()
+        uris = [call.kwargs["uri"] for call in request_util.run_request.call_args_list]
+        self.assertEqual(uris[0], f"{RAWLS_DEV_LINK}/workspaces?")
+        self.assertEqual(uris[1], f"{SAM_DEV_LINK}/users/v2/self")
+
+    def test_dev_terra_groups_use_dev_sam(self):
+        request_util = MagicMock()
+        TerraGroups(request_util=request_util, env="dev").get_all_groups()
+        self.assertTrue(request_util.run_request.call_args.kwargs["uri"].startswith(SAM_DEV_LINK))
+
+    def test_dev_workspace_uses_dev_rawls(self):
+        request_util = MagicMock()
+        workspace = TerraWorkspace(
+            billing_project="test_billing_project",
+            workspace_name="test_workspace",
+            request_util=request_util,
+            env="dev",
+        )
+        workspace.get_submission_status(submission_id="sub-1")
+        self.assertEqual(
+            request_util.run_request.call_args.kwargs["uri"],
+            f"{RAWLS_DEV_LINK}/workspaces/test_billing_project/test_workspace/submissions/sub-1",
+        )
+
+    def test_prod_is_the_default(self):
+        terra = Terra(request_util=MagicMock())
+        self.assertEqual((terra.rawls_link, terra.sam_link), (RAWLS_LINK, SAM_LINK))
+
+    def test_invalid_env_raises(self):
+        with self.assertRaises(ValueError):
+            Terra(request_util=MagicMock(), env="staging")
+
+
+class TestSamLookups(unittest.TestCase):
+    def setUp(self):
+        self.request_util = MagicMock()
+        self.terra = Terra(request_util=self.request_util)
+
+    def test_get_user_info(self):
+        self.terra.get_user_info()
+        self.request_util.run_request.assert_called_once_with(uri=f"{SAM_LINK}/users/v2/self", method="GET")
+
+    def test_get_snapshot_auth_domain(self):
+        self.terra.get_snapshot_auth_domain(snapshot_id="snap-1")
+        self.request_util.run_request.assert_called_once_with(
+            uri=f"{SAM_LINK}/resources/v2/datasnapshot/snap-1/authDomain", method="GET"
+        )
+
+
+class TestWorkspaceCreateAndImport(unittest.TestCase):
+    def setUp(self):
+        self.request_util = MagicMock()
+        self.workspace = TerraWorkspace(
+            billing_project="test_billing_project",
+            workspace_name="test_workspace",
+            request_util=self.request_util,
+        )
+        self.base = f"{TERRA_PROD_LINK}/workspaces/test_billing_project/test_workspace"
+
+    def _payload(self):
+        return json.loads(self.request_util.run_request.call_args.kwargs["data"])
+
+    def test_create_workspace_omits_bucket_logging_by_default(self):
+        self.workspace.create_workspace()
+        self.assertNotIn("enhancedBucketLogging", self._payload())
+
+    def test_create_workspace_with_enhanced_bucket_logging(self):
+        self.workspace.create_workspace(enhanced_bucket_logging=True)
+        self.assertIs(self._payload()["enhancedBucketLogging"], True)
+
+    def test_create_workspace_goes_through_orchestration_by_default(self):
+        self.workspace.create_workspace()
+        self.assertEqual(self.request_util.run_request.call_args.kwargs["uri"], f"{TERRA_PROD_LINK}/workspaces")
+
+    def test_create_workspace_direct_to_rawls(self):
+        self.workspace.create_workspace(direct_to_rawls=True)
+        self.assertEqual(self.request_util.run_request.call_args.kwargs["uri"], f"{RAWLS_LINK}/workspaces")
+
+    def test_import_job(self):
+        self.workspace.import_job(
+            url="https://example.com/manifest.json", filetype="tdrexport", options={"tdrSyncPermissions": False}
+        )
+        kwargs = self.request_util.run_request.call_args.kwargs
+        self.assertEqual(kwargs["uri"], f"{self.base}/importJob")
+        self.assertEqual(kwargs["method"], "POST")
+        self.assertEqual(kwargs["content_type"], "application/json")
+        self.assertEqual(
+            self._payload(),
+            {"url": "https://example.com/manifest.json", "filetype": "tdrexport",
+             "options": {"tdrSyncPermissions": False}},
+        )
+
+    def test_import_job_default_options(self):
+        self.workspace.import_job(url="https://example.com/x.pfb", filetype="pfb")
+        self.assertIsNone(self._payload()["options"])
+
+    def test_get_import_job_status(self):
+        self.workspace.get_import_job_status(job_id="job-1")
+        self.request_util.run_request.assert_called_once_with(uri=f"{self.base}/importJob/job-1", method="GET")

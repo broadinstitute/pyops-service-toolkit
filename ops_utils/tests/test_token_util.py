@@ -1,6 +1,10 @@
 import unittest
 import os
+from datetime import datetime
 from unittest.mock import patch, MagicMock
+
+import pytz
+from google.auth import compute_engine
 
 from ops_utils.token_util import Token
 
@@ -8,47 +12,72 @@ from ops_utils.token_util import Token
 class TestToken(unittest.TestCase):
     """Test the Token class with a mocked GCP token"""
 
-    @patch("oauth2client.client.GoogleCredentials.get_application_default")
-    def setUp(self, mock_get_application_default):
-        self.mock_get_application_default = mock_get_application_default
+    @patch("ops_utils.token_util.google.auth.default")
+    def setUp(self, mock_google_auth_default):
+        self.mock_google_auth_default = mock_google_auth_default
 
-        # Mock the original GoogleCredentials instance
-        self.mock_google_credentials_instance = MagicMock()
-        self.mock_get_application_default.return_value = self.mock_google_credentials_instance
-
-        # Mock the object returned by create_scoped
-        self.mock_scoped_credentials = MagicMock()
-        self.mock_google_credentials_instance.create_scoped.return_value = self.mock_scoped_credentials
-
-        # Set refresh, token, expiry on the *scoped credentials*
-        self.mock_scoped_credentials.refresh = MagicMock()
+        # Mock the credentials returned by google.auth.default() (a user login: no scopes required)
+        self.mock_credentials = MagicMock()
+        self.mock_credentials.requires_scopes = False
+        self.mock_google_auth_default.return_value = (self.mock_credentials, "fake-project")
 
         # Instantiate the Token class
         self.gcp_token = Token(token_file=None)
 
     def test_init_gcp(self):
         """Test the init method using GCP token"""
-        self.mock_get_application_default.assert_called_once()
+        self.mock_google_auth_default.assert_called_once_with()
+        # A user login keeps the scopes it was granted (not re-scoped)
+        self.mock_credentials.with_scopes.assert_not_called()
+        self.assertIs(self.gcp_token.credentials, self.mock_credentials)
 
-        self.mock_google_credentials_instance.create_scoped.assert_called_once_with(
+    @patch("ops_utils.token_util.google.auth.default")
+    def test_init_adc_service_account_key_is_scoped(self, mock_default):
+        sa_credentials = MagicMock()
+        sa_credentials.requires_scopes = True
+        mock_default.return_value = (sa_credentials, "fake-project")
+        token = Token()
+        sa_credentials.with_scopes.assert_called_once_with(
             ["https://www.googleapis.com/auth/userinfo.profile", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/devstorage.full_control"]
         )
+        self.assertIs(token.credentials, sa_credentials.with_scopes.return_value)
+
+    @patch("ops_utils.token_util.google.auth.default")
+    def test_init_compute_engine_keeps_vm_scopes(self, mock_default):
+        gce_credentials = MagicMock(spec=compute_engine.Credentials)
+        gce_credentials.requires_scopes = True
+        mock_default.return_value = (gce_credentials, "fake-project")
+        token = Token()
+        gce_credentials.with_scopes.assert_not_called()
+        self.assertIs(token.credentials, gce_credentials)
 
     def test_get_gcp_token(self):
-        # Mock the result of get_access_token()
-        mock_access_token_response = MagicMock()
-        mock_access_token_response.access_token = "fake-token"
-        self.mock_scoped_credentials.get_access_token.return_value = mock_access_token_response
+        self.mock_credentials.token = "fake-token"
+        self.mock_credentials.expiry = datetime(2030, 1, 1, 12, 0, 0)  # google-auth: naive UTC
 
         # Call the method
         token = self.gcp_token._get_gcp_token()
 
         # Assertions
-        self.mock_scoped_credentials.refresh.assert_called_once()
-        self.mock_scoped_credentials.get_access_token.assert_called_once()
-        self.mock_scoped_credentials.token_expiry.replace.assert_called_once()
-
+        self.mock_credentials.refresh.assert_called_once()
         self.assertEqual(token, "fake-token")
+        self.assertEqual(self.gcp_token.expiry, datetime(2030, 1, 1, 12, 0, 0, tzinfo=pytz.UTC))
+
+    def test_get_gcp_token_reuses_unexpired_token(self):
+        self.mock_credentials.token = "fake-token"
+        self.mock_credentials.expiry = datetime(2030, 1, 1, 12, 0, 0)
+        self.gcp_token._get_gcp_token()
+        self.gcp_token._get_gcp_token()
+        self.mock_credentials.refresh.assert_called_once()
+
+    @patch("ops_utils.token_util.service_account.Credentials.from_service_account_file")
+    def test_init_service_account(self, mock_from_file):
+        token = Token(service_account_json="/path/sa.json", extra_scopes=["https://example.com/scope"])
+        mock_from_file.assert_called_once_with(
+            "/path/sa.json",
+            scopes=["https://www.googleapis.com/auth/userinfo.profile", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/devstorage.full_control", "https://example.com/scope"]
+        )
+        self.assertIs(token.credentials, mock_from_file.return_value)
 
     @patch("ops_utils.token_util.Token._get_gcp_token")
     def test_get_token_gcp(self, mock_get_gcp_token):

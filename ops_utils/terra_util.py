@@ -24,11 +24,32 @@ WORKSPACE_LINK = "https://workspace.dsde-prod.broadinstitute.org/api/workspaces/
 """@private"""
 SAM_LINK = "https://sam.dsde-prod.broadinstitute.org/api"
 """@private"""
+SAM_DEV_LINK = "https://sam.dsde-dev.broadinstitute.org/api"
+"""@private"""
 RAWLS_LINK = "https://rawls.dsde-prod.broadinstitute.org/api"
+"""@private"""
+RAWLS_DEV_LINK = "https://rawls.dsde-dev.broadinstitute.org/api"
 """@private"""
 
 MEMBER = "member"
 ADMIN = "admin"
+
+
+def _rawls_and_sam_links(env: str) -> tuple[str, str]:
+    """
+    Return the (Rawls, Sam) base links for the given environment.
+
+    Args:
+        env (str): Either 'dev' or 'prod' (case-insensitive).
+
+    Returns:
+        tuple[str, str]: The Rawls link and the Sam link for that environment.
+    """
+    if env.lower() == "dev":
+        return RAWLS_DEV_LINK, SAM_DEV_LINK
+    if env.lower() == "prod":
+        return RAWLS_LINK, SAM_LINK
+    raise ValueError(f"Invalid environment: {env}. Must be 'dev' or 'prod'.")
 
 
 class Terra:
@@ -41,9 +62,44 @@ class Terra:
         **Args:**
         - request_util (`ops_utils.request_util.RunRequest`): An instance of a
             request utility class to handle HTTP requests.
+        - env (str, optional): The Terra environment, `dev` or `prod`. Selects the Rawls and Sam
+            links. Defaults to `prod`.
         """
         self.request_util = request_util
         """@private"""
+        self.rawls_link, self.sam_link = _rawls_and_sam_links(env)
+        """@private"""
+
+    def get_user_info(self) -> requests.Response:
+        """
+        Get the Terra user behind the current credentials (Sam `GET /users/v2/self`).
+
+        Resolves a Terra pet service account to its owning user, so it can be used to find out which
+        Terra user a workflow is running as.
+
+        **Returns:**
+        - requests.Response: The response from the request. Its JSON includes the user's `email`.
+        """
+        return self.request_util.run_request(
+            uri=f"{self.sam_link}/users/v2/self",
+            method=GET
+        )
+
+    def get_snapshot_auth_domain(self, snapshot_id: str) -> requests.Response:
+        """
+        Get the authorization domain of a TDR snapshot (Sam `datasnapshot` resource).
+
+        **Args:**
+        - snapshot_id (str): The TDR snapshot id.
+
+        **Returns:**
+        - requests.Response: The response from the request. Its JSON is the list of auth-domain group
+            names (empty for a snapshot with no auth domain).
+        """
+        return self.request_util.run_request(
+            uri=f"{self.sam_link}/resources/v2/datasnapshot/{snapshot_id}/authDomain",
+            method=GET
+        )
 
     def fetch_accessible_workspaces(self, fields: Optional[list[str]]) -> requests.Response:
         """
@@ -56,7 +112,7 @@ class Terra:
         - requests.Response: The response from the request.
         """
         fields_str = "fields=" + ",".join(fields) if fields else ""
-        url = f'{RAWLS_LINK}/workspaces?{fields_str}'
+        url = f'{self.rawls_link}/workspaces?{fields_str}'
         return self.request_util.run_request(
             uri=url,
             method=GET
@@ -69,7 +125,7 @@ class Terra:
         **Returns:**
         - requests.Response: The response from the request.
         """
-        url = f"{SAM_LINK}/google/v1/user/petServiceAccount/key"
+        url = f"{self.sam_link}/google/v1/user/petServiceAccount/key"
         return self.request_util.run_request(
             uri=url,
             method=GET
@@ -84,15 +140,19 @@ class TerraGroups:
     CONFLICT_STATUS_CODE = 409
     """@private"""
 
-    def __init__(self, request_util: RunRequest):
+    def __init__(self, request_util: RunRequest, env: str = "prod"):
         """
         Initialize the TerraGroups class.
 
         **Args:**
         - request_util (`ops_utils.request_util.RunRequest`): An instance of a request
          utility class to handle HTTP requests.
+        - env (str, optional): The Terra environment, `dev` or `prod`. Selects the Sam link.
+            Defaults to `prod`.
         """
         self.request_util = request_util
+        """@private"""
+        self.rawls_link, self.sam_link = _rawls_and_sam_links(env)
         """@private"""
 
     def _check_role(self, role: str) -> None:
@@ -115,7 +175,7 @@ class TerraGroups:
         **Returns:**
         - requests.Response: The response from the request.
         """
-        url = f"{SAM_LINK}/groups/v1"
+        url = f"{self.sam_link}/groups/v1"
         return self.request_util.run_request(
             uri=url,
             method=GET
@@ -134,7 +194,7 @@ class TerraGroups:
         **Returns:**
         - requests.Response: The response from the request.
         """
-        url = f"{SAM_LINK}/groups/v1/{group}/{role}/{email}"
+        url = f"{self.sam_link}/groups/v1/{group}/{role}/{email}"
         self._check_role(role)
         logging.info(f"Removing {email} from group {group}")
         return self.request_util.run_request(
@@ -153,7 +213,7 @@ class TerraGroups:
         **Returns:**
         - requests.Response: The response from the request.
         """
-        url = f"{SAM_LINK}/groups/v1/{group_name}"
+        url = f"{self.sam_link}/groups/v1/{group_name}"
         accept_return_codes = [self.CONFLICT_STATUS_CODE] if continue_if_exists else []
         response = self.request_util.run_request(
             uri=url,
@@ -177,7 +237,7 @@ class TerraGroups:
         **Returns:**
         - requests.Response: The response from the request.
         """
-        url = f"{SAM_LINK}/groups/v1/{group_name}"
+        url = f"{self.sam_link}/groups/v1/{group_name}"
         logging.info(f"Deleting group {group_name}")
         return self.request_util.run_request(
             uri=url,
@@ -201,7 +261,7 @@ class TerraGroups:
         **Returns:**
         - requests.Response: The response from the request.
         """
-        url = f"{SAM_LINK}/groups/v1/{group}/{role}/{email}"
+        url = f"{self.sam_link}/groups/v1/{group}/{role}/{email}"
         self._check_role(role)
         accept_return_codes = [self.CONFLICT_STATUS_CODE] if continue_if_exists else []
         logging.info(f"Adding {email} to group {group} as {role}")
@@ -223,7 +283,7 @@ class TerraGroups:
         **Returns:**
         - requests.Response: The response from the request.
         """
-        url = f"{SAM_LINK}/groups/v1/{group}/{role}"
+        url = f"{self.sam_link}/groups/v1/{group}/{role}"
         self._check_role(role)
         logging.info(f"Checking {role}s in group {group}")
         return self.request_util.run_request(
@@ -274,6 +334,8 @@ class TerraWorkspace:
             """@private"""
         else:
             raise ValueError(f"Invalid environment: {env}. Must be 'dev' or 'prod'.")
+        self.rawls_link, self.sam_link = _rawls_and_sam_links(env)
+        """@private"""
 
     def __repr__(self) -> str:
         """
@@ -633,6 +695,8 @@ class TerraWorkspace:
             auth_domain: list[dict] = [],
             attributes: dict = {},
             continue_if_exists: bool = False,
+            enhanced_bucket_logging: Optional[bool] = None,
+            direct_to_rawls: bool = False,
     ) -> requests.Response:
         """
         Create a new workspace in Terra.
@@ -642,22 +706,30 @@ class TerraWorkspace:
                 like `[{"membersGroupName": "some_auth_domain"}]`. Defaults to an empty list.
         - attributes (dict, optional): A dictionary of attributes for the workspace. Defaults to an empty dictionary.
         - continue_if_exists (bool, optional): Whether to continue if the workspace already exists. Defaults to `False`.
+        - enhanced_bucket_logging (bool, optional): Turn on enhanced access logging for the workspace
+                bucket. Set to `True` for a workspace that will hold controlled-access data, especially one
+                created without an auth domain that gets one later (e.g. from a data import). Defaults to
+                `None` (not sent, so Terra's default applies).
+        - direct_to_rawls (bool, optional): Send the request straight to Rawls instead of through
+                Firecloud Orchestration (which passes the same request on to Rawls). Defaults to `False`.
 
         **Returns:**
         - requests.Response: The response from the request.
         """
-        payload = {
+        payload: dict[str, Any] = {
             "namespace": self.billing_project,
             "name": self.workspace_name,
             "authorizationDomain": auth_domain,
             "attributes": attributes,
             "cloudPlatform": GCP
         }
+        if enhanced_bucket_logging is not None:
+            payload["enhancedBucketLogging"] = enhanced_bucket_logging
         # If workspace already exists then continue if exists
         accept_return_codes = [self.CONFLICT_STATUS_CODE] if continue_if_exists else []
         logging.info(f"Creating workspace {self.billing_project}/{self.workspace_name}")
         response = self.request_util.run_request(
-            uri=f"{self.terra_link}/workspaces",
+            uri=f"{self.rawls_link if direct_to_rawls else self.terra_link}/workspaces",
             method=POST,
             content_type=APPLICATION_JSON,
             data=json.dumps(payload),
@@ -725,7 +797,7 @@ class TerraWorkspace:
         **Returns:**
         - requests.Response: The response from the request.
         """
-        endpoint = f"{RAWLS_LINK}/workspaces/{self.billing_project}/{self.workspace_name}/entities/batchUpsert"
+        endpoint = f"{self.rawls_link}/workspaces/{self.billing_project}/{self.workspace_name}/entities/batchUpsert"
         return self.request_util.run_request(
             uri=endpoint,
             data=json.dumps(update_dict),
@@ -844,6 +916,44 @@ class TerraWorkspace:
             accept_return_codes=accept_return_codes
         )
 
+    def import_job(self, url: str, filetype: str, options: Optional[dict] = None) -> requests.Response:
+        """
+        Start an asynchronous data import into the workspace's data tables (Firecloud `importJob`).
+
+        **Args:**
+        - url (str): The URL of the file to import, e.g. a signed PFB URL from the AnVIL Data Explorer
+                or a signed TDR snapshot-export `manifest.json` URL.
+        - filetype (str): The import file type, e.g. `pfb` or `tdrexport`.
+        - options (dict, optional): Import options, e.g. `{"tdrSyncPermissions": False}` for a
+                `tdrexport` import. Defaults to `None`.
+
+        **Returns:**
+        - requests.Response: The response from the request. Its JSON includes the import job's `jobId`.
+                Poll it with `get_import_job_status`.
+        """
+        return self.request_util.run_request(
+            uri=f"{self.terra_link}/workspaces/{self.billing_project}/{self.workspace_name}/importJob",
+            method=POST,
+            content_type=APPLICATION_JSON,
+            data=json.dumps({"url": url, "filetype": filetype, "options": options})
+        )
+
+    def get_import_job_status(self, job_id: str) -> requests.Response:
+        """
+        Get the status of an import job started with `import_job`.
+
+        **Args:**
+        - job_id (str): The import job id.
+
+        **Returns:**
+        - requests.Response: The response from the request. Its JSON includes the job `status`
+                (e.g. `Pending`, `Translating`, `ReadyForUpsert`, `Upserting`, `Done`, `Error`).
+        """
+        return self.request_util.run_request(
+            uri=f"{self.terra_link}/workspaces/{self.billing_project}/{self.workspace_name}/importJob/{job_id}",
+            method=GET
+        )
+
     def delete_workspace(self) -> requests.Response:
         """
         Delete a Terra workspace.
@@ -896,7 +1006,7 @@ class TerraWorkspace:
         accepted_return_code = [403] if ignore_direct_access_error else []
 
         res = self.request_util.run_request(
-            uri=f"{SAM_LINK}/resources/v2/workspace/{workspace_id}/leave",
+            uri=f"{self.sam_link}/resources/v2/workspace/{workspace_id}/leave",
             method=DELETE,
             accept_return_codes=accepted_return_code
         )
@@ -962,7 +1072,7 @@ class TerraWorkspace:
             }
         ]
         return self.request_util.run_request(
-            uri=f"{RAWLS_LINK}/workspaces/v2/{self.billing_project}/{self.workspace_name}/settings",
+            uri=f"{self.rawls_link}/workspaces/v2/{self.billing_project}/{self.workspace_name}/settings",
             method=PUT,
             content_type=APPLICATION_JSON,
             data=json.dumps(body)
@@ -982,7 +1092,7 @@ class TerraWorkspace:
         workspace_bucket = bucket if bucket else self.get_workspace_bucket()
         bucket_prefix_stripped = workspace_bucket.removeprefix("fc-secure-").removeprefix("fc-")
         return self.request_util.run_request(
-            uri=f"{SAM_LINK}/resources/v2/workspace/{bucket_prefix_stripped}/policies/reader/public",
+            uri=f"{self.sam_link}/resources/v2/workspace/{bucket_prefix_stripped}/policies/reader/public",
             method=GET
         )
 
@@ -1070,7 +1180,7 @@ class TerraWorkspace:
         """
         logging.info(f"Attempting to add user comment: '{user_comment}' to submission: '{submission_id}'")
         return self.request_util.run_request(
-            uri=f"{RAWLS_LINK}/workspaces/{self.billing_project}/{self.workspace_name}/submissions/{submission_id}",
+            uri=f"{self.rawls_link}/workspaces/{self.billing_project}/{self.workspace_name}/submissions/{submission_id}",  # noqa: E501
             method=PATCH,
             content_type=APPLICATION_JSON,
             data=json.dumps({"userComment": user_comment}),
@@ -1138,7 +1248,7 @@ class TerraWorkspace:
         **Returns:**
         - requests.Response: The response from the request.
         """
-        url = f"{RAWLS_LINK}/workspaces/{self.billing_project}/{self.workspace_name}/submissions/{submission_id}/retry"
+        url = f"{self.rawls_link}/workspaces/{self.billing_project}/{self.workspace_name}/submissions/{submission_id}/retry"  # noqa: E501
         payload = {"retryType": "Failed"}
         logging.info(
             f"Retrying failed submission: '{submission_id}' in workspace {self.billing_project}/{self.workspace_name}"
@@ -1160,7 +1270,7 @@ class TerraWorkspace:
         **Returns:**
         - requests.Response: The response from the request.
         """
-        url = f"{RAWLS_LINK}/workspaces/{self.billing_project}/{self.workspace_name}/submissions/{submission_id}"
+        url = f"{self.rawls_link}/workspaces/{self.billing_project}/{self.workspace_name}/submissions/{submission_id}"
         logging.info(
             f"Getting status for submission: '{submission_id}' in workspace {self.billing_project}/{self.workspace_name}"  # noqa: E501
         )
@@ -1176,7 +1286,7 @@ class TerraWorkspace:
         **Returns:**
         - requests.Response: The response from the request.
         """
-        url = f"{RAWLS_LINK}/workspaces/{self.billing_project}/{self.workspace_name}/submissions"
+        url = f"{self.rawls_link}/workspaces/{self.billing_project}/{self.workspace_name}/submissions"
         logging.info(
             f"Getting status for all submissions in workspace {self.billing_project}/{self.workspace_name}"
         )
@@ -1203,7 +1313,7 @@ class TerraWorkspace:
         - requests.Response: The response from the request.
         """
         expand_metadata = '?expandSubWorkflows=true' if expand_sub_workflow_metadata else ''
-        url = f"{RAWLS_LINK}/workspaces/{self.billing_project}/{self.workspace_name}/submissions/{submission_id}/workflows/{workflow_id}{expand_metadata}"  # noqa: E501
+        url = f"{self.rawls_link}/workspaces/{self.billing_project}/{self.workspace_name}/submissions/{submission_id}/workflows/{workflow_id}{expand_metadata}"  # noqa: E501
         logging.info(
             f"Getting status for workflow: '{workflow_id}' in submission: '{submission_id}' "
             f"in workspace {self.billing_project}/{self.workspace_name}"
@@ -1288,7 +1398,7 @@ class TerraWorkspace:
         **Returns:**
         - requests.Response: The response from the request.
         """
-        url = f"{RAWLS_LINK}/workspaces/{self.billing_project}/{self.workspace_name}?userProject={terra_google_project_id}"  # noqa: E501
+        url = f"{self.rawls_link}/workspaces/{self.billing_project}/{self.workspace_name}?userProject={terra_google_project_id}"  # noqa: E501
         logging.info(
             f"Getting workspace details for workspace '{self.workspace_name}' using Terra Google"
             f" project ID: '{terra_google_project_id}'"

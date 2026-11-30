@@ -27,7 +27,7 @@ dependencies = [
     "azure-identity==1.17.1",
     "azure-storage-blob==12.21.0",
     "atlassian-python-api==4.0.7",
-    "oauth2client",
+    "oauth2client",  # no longer used by ops_utils (Token uses google-auth); kept for downstream code that imports it, remove in a major release
     "backoff",
     "aiohttp",
     "pytz",
