@@ -421,3 +421,40 @@ class TestWorkspaceCreateAndImport(unittest.TestCase):
     def test_get_import_job_status(self):
         self.workspace.get_import_job_status(job_id="job-1")
         self.request_util.run_request.assert_called_once_with(uri=f"{self.base}/importJob/job-1", method="GET")
+
+
+class TestLinkedAccountAndDrsUris(unittest.TestCase):
+    def setUp(self):
+        self.request_util = MagicMock()
+
+    def test_get_linked_account(self):
+        Terra(request_util=self.request_util).get_linked_account("fence")
+        self.request_util.run_request.assert_called_once_with(
+            uri="https://externalcreds.dsde-prod.broadinstitute.org/api/oauth/v1/fence",
+            method="GET",
+            accept_return_codes=[400, 404],
+        )
+        Terra(request_util=self.request_util, env="dev").get_linked_account("ras")
+        self.assertEqual(self.request_util.run_request.call_args.kwargs["uri"],
+                         "https://externalcreds.dsde-dev.broadinstitute.org/api/oauth/v1/ras")
+
+    def test_get_drs_uris(self):
+        workspace = TerraWorkspace(billing_project="bp", workspace_name="ws", request_util=self.request_util)
+        guid = "dg.4503/0d3df55e-9739-42eb-a45b-430bc3a57779"
+        rows = {
+            "file": [
+                {"name": "f1", "attributes": {"object_id": guid, "drs": f"drs://dg.4503:{guid}"}},
+                {"name": "f2", "attributes": {"other": "drs://host/x", "n": 1}},
+            ],
+            "subject": [{"name": "s1", "attributes": {"age": 3}}],
+        }
+        with patch.object(TerraWorkspace, "get_workspace_entity_info") as entity_info, \
+                patch.object(TerraWorkspace, "get_gcp_workspace_metrics",
+                             side_effect=lambda entity_type, verbose: rows[entity_type]):
+            entity_info.return_value.json.return_value = {"subject": {}, "file": {}}
+            self.assertEqual(workspace.get_drs_uris(), {
+                f"drs://dg.4503:{guid}": ["file/f1/drs"],
+                "drs://host/x": ["file/f2/other"],
+            })
+            self.assertEqual(workspace.get_drs_uris(include_gen3_guids=True)[f"drs://dg.4503:{guid}"],
+                             ["file/f1/object_id", "file/f1/drs"])

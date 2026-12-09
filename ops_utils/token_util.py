@@ -3,6 +3,7 @@ import pytz
 import logging
 import requests
 import os
+import threading
 from typing import Optional, Union
 from datetime import datetime, timedelta
 
@@ -29,6 +30,8 @@ class Token:
         - service_account_json (str, optional): Path to service account JSON key file.
         """
         self.expiry: Optional[datetime] = None
+        """@private"""
+        self._lock = threading.Lock()
         """@private"""
         self.token_string: Optional[str] = ""
         """@private"""
@@ -89,12 +92,18 @@ class Token:
                       'https://www.googleapis.com/auth/userinfo.email']
             url = f"http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token?scopes={','.join(SCOPES)}"  # noqa: E501
             token_response = requests.get(url, headers={'Metadata-Flavor': 'Google'})
-            self.token_string = token_response.json()['access_token']
-        return token_response.json()['access_token']
+            token_json = token_response.json()
+            self.token_string = token_json['access_token']
+            # Remember when it expires so the token is reused instead of fetched on every call
+            self.expiry = datetime.now(pytz.UTC) + timedelta(seconds=int(token_json.get('expires_in', 0)))
+        return self.token_string
 
     def get_token(self) -> str:
         """
         Generate a token with a set expiration time.
+
+        Safe to call from several threads that share one `Token`: only one of them refreshes an
+        expiring token, and the others wait and reuse the new one.
 
         **Returns:**
         - string: The generated token
@@ -102,7 +111,7 @@ class Token:
         # If token file provided then always return contents
         if self.token_file:
             return self.token_string  # type: ignore[return-value]
-        else:
+        with self._lock:
             # detect if this is running as a cloud run job
             if os.getenv("CLOUD_RUN_JOB"):
                 return self._get_sa_token()  # type: ignore[return-value]

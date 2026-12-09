@@ -118,3 +118,42 @@ class TestToken(unittest.TestCase):
 
         # Assert that the SA token method was called if CLOUD_RUN_JOB env is set
         sa_token_patch.assert_called_once()
+
+class TestTokenThreadsAndCloudRun(unittest.TestCase):
+    @patch("ops_utils.token_util.google.auth.default")
+    def test_concurrent_get_token_refreshes_once(self, mock_default):
+        import threading
+        import time
+        credentials = MagicMock()
+        credentials.requires_scopes = False
+
+        def slow_refresh(_request):
+            time.sleep(0.05)
+            credentials.token = "fresh-token"
+            credentials.expiry = datetime(2030, 1, 1, 12, 0, 0)
+
+        credentials.refresh.side_effect = slow_refresh
+        mock_default.return_value = (credentials, "fake-project")
+        token = Token()
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(token.get_token())) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        credentials.refresh.assert_called_once()
+        self.assertEqual(results, ["fresh-token"] * 8)
+
+    @patch.dict(os.environ, {"CLOUD_RUN_JOB": "true"})
+    @patch("ops_utils.token_util.requests.get")
+    @patch("ops_utils.token_util.google.auth.default")
+    def test_cloud_run_token_is_reused_until_expiry(self, mock_default, mock_get):
+        mock_default.return_value = (MagicMock(requires_scopes=False), "fake-project")
+        response = MagicMock()
+        response.json.return_value = {"access_token": "sa-token", "expires_in": 3599}
+        mock_get.return_value = response
+        token = Token()
+        self.assertEqual(token.get_token(), "sa-token")
+        self.assertEqual(token.get_token(), "sa-token")
+        mock_get.assert_called_once()
+        self.assertGreater(token.expiry, datetime.now(pytz.UTC))
