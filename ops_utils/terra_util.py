@@ -12,6 +12,7 @@ from . import deprecated
 from .vars import GCP, APPLICATION_JSON
 from .gcp_utils import GCPCloudFunctions
 from .request_util import GET, POST, PATCH, PUT, DELETE, RunRequest
+from .drs_util import find_drs_uris
 
 # Constants for Terra API links
 TERRA_DEV_LINK = "https://firecloud-orchestration.dsde-dev.broadinstitute.org/api"
@@ -29,6 +30,10 @@ SAM_DEV_LINK = "https://sam.dsde-dev.broadinstitute.org/api"
 RAWLS_LINK = "https://rawls.dsde-prod.broadinstitute.org/api"
 """@private"""
 RAWLS_DEV_LINK = "https://rawls.dsde-dev.broadinstitute.org/api"
+"""@private"""
+ECM_LINK = "https://externalcreds.dsde-prod.broadinstitute.org/api"
+"""@private"""
+ECM_DEV_LINK = "https://externalcreds.dsde-dev.broadinstitute.org/api"
 """@private"""
 
 MEMBER = "member"
@@ -69,6 +74,29 @@ class Terra:
         """@private"""
         self.rawls_link, self.sam_link = _rawls_and_sam_links(env)
         """@private"""
+        self.ecm_link = ECM_DEV_LINK if env.lower() == "dev" else ECM_LINK
+        """@private"""
+
+    def get_linked_account(self, provider: str) -> requests.Response:
+        """
+        Get the current user's link to an outside account (Terra > Profile > External Identities).
+
+        Uses Terra's External Credentials Manager. A data commons such as NHLBI BioData Catalyst must be
+        linked before DRSHub can get signed URLs for the user's data there.
+
+        **Args:**
+        - provider (str): The provider, e.g. `fence` (NHLBI BioData Catalyst), `dcf-fence` (NCI CRDC),
+                `kids-first`, `ras` or `github`.
+
+        **Returns:**
+        - requests.Response: The response. 200 means linked; its JSON includes `externalUserId` and
+                `expirationTimestamp`. 404 means not linked. 400 means an unknown provider.
+        """
+        return self.request_util.run_request(
+            uri=f"{self.ecm_link}/oauth/v1/{provider}",
+            method=GET,
+            accept_return_codes=[400, 404],
+        )
 
     def get_user_info(self) -> requests.Response:
         """
@@ -498,6 +526,25 @@ class TerraWorkspace:
             converted_row[f"{row['entityType']}_id"] = row['name']
             convert_metrics.append(converted_row)
         return convert_metrics
+
+    def get_drs_uris(self, include_gen3_guids: bool = False) -> dict[str, list[str]]:
+        """
+        Find every unique DRS URI in the workspace's tables, and where each one is used.
+
+        **Args:**
+        - include_gen3_guids (bool, optional): Also count bare Gen3 GUIDs such as `dg.4503/<uuid>` (how a Gen3
+                PFB import stores `object_id`), returned as `drs://dg.4503:dg.4503/<uuid>`. Defaults to `False`.
+
+        **Returns:**
+        - dict[str, list[str]]: Each DRS URI, mapped to every `table/row/column` it appears in.
+        """
+        locations: dict[str, list[str]] = {}
+        for table in sorted(self.get_workspace_entity_info().json()):
+            for row in self.get_gcp_workspace_metrics(entity_type=table, verbose=False):
+                for column, value in row.get("attributes", {}).items():
+                    for uri in dict.fromkeys(find_drs_uris(value, include_gen3_guids)):
+                        locations.setdefault(uri, []).append(f"{table}/{row['name']}/{column}")
+        return locations
 
     def get_specific_entity_metrics(self, entity_type: str, entity_name: str) -> requests.Response:
         """
