@@ -1,7 +1,10 @@
 from unittest import TestCase
 from unittest.mock import patch, MagicMock, call
 
-from ops_utils.tdr_utils.tdr_table_utils import SetUpTDRTables, MatchSchemas
+import pytest
+
+from ops_utils.tdr_utils.tdr_table_utils import SetUpTDRTables, MatchSchemas, SetUpTDRTablesFromSchema
+from ops_utils.tdr_utils.tdr_schema_validation_utils import TDRSchemaValidationError
 
 TARGET_TABLE = "sample"
 PRIMARY_KEY = f'{TARGET_TABLE}_id'
@@ -244,6 +247,26 @@ class TestSetUpTDRTables(TestCase):
         # Assert sys.exit(1) was called due to schema mismatch and no ignore flag
         mock_sys_exit.assert_called_once_with(1)
 
+    def test_run_raises_on_mismatch_when_asked(self):
+        """With raise_on_mismatch, a mismatch raises an error naming the columns instead of exiting"""
+        self.mock_tdr_instance.get_dataset_info.return_value = MagicMock(
+            json=MagicMock(return_value={'schema': {'tables': [{
+                'name': 'sample',
+                'columns': [
+                    {'name': 'sample_id', 'required': True, 'datatype': 'string', 'array_of': False},
+                    {'name': 'participant_id', 'required': True, 'datatype': 'string', 'array_of': False},
+                ],
+                'primaryKey': ['sample_id'],
+            }]}})
+        )
+        table_util = SetUpTDRTables(
+            tdr=self.mock_tdr_instance, dataset_id=self.dataset_id, table_info_dict=NEW_TABLE_INFO,
+            raise_on_mismatch=True
+        )
+        with pytest.raises(TDRSchemaValidationError, match="column 'sex' would need to be added to existing table"):
+            table_util.run()
+        self.mock_tdr_instance.update_dataset_schema.assert_not_called()
+
     def test_compare_table_matching_schemas(self):
         expected_schema = {
             'name': 'sample',
@@ -446,3 +469,122 @@ class TestMatchSchemas(TestCase):
         table_names = [table['name'] for table in kwargs['tables_to_add']]
         self.assertIn('table_b', table_names)
         self.assertIn('table_c', table_names)
+
+
+def _dataset_info(tables, relationships=None):
+    return MagicMock(json=MagicMock(return_value={
+        'id': 'fake-dataset-id',
+        'schema': {'tables': tables, 'relationships': relationships or [], 'assets': []},
+    }))
+
+
+def _tdr_column(name, datatype='string', array_of=False, required=False):
+    return {'name': name, 'datatype': datatype, 'array_of': array_of, 'required': required}
+
+
+PROVIDED_SCHEMA = {
+    'tables': [
+        {
+            'name': 'person',
+            'columns': [
+                {'name': 'person_id', 'datatype': 'int64', 'required': True},
+                {'name': 'gender', 'datatype': 'string'},
+            ],
+            'primaryKey': ['person_id'],
+        },
+        {
+            'name': 'visit',
+            'columns': [{'name': 'visit_id', 'datatype': 'int64'}, {'name': 'person_id', 'datatype': 'int64'}],
+            'primaryKey': ['visit_id'],
+        },
+        {
+            'name': 'note',
+            'columns': [{'name': 'note_id', 'datatype': 'int64'}],
+        },
+    ],
+    'relationships': [
+        {
+            'name': 'visit_person',
+            'from': {'table': 'visit', 'column': 'person_id'},
+            'to': {'table': 'person', 'column': 'person_id'},
+        }
+    ],
+}
+EXISTING_PERSON = {
+    'name': 'person',
+    'columns': [_tdr_column('person_id', 'int64', required=True), _tdr_column('gender')],
+    'primaryKey': ['person_id'],
+    'partitionMode': 'none',
+    'rowCount': 4,
+}
+EXISTING_VISIT_DIFFERENT = {
+    'name': 'visit',
+    'columns': [_tdr_column('visit_id', 'string'), _tdr_column('person_id', 'int64')],
+    'primaryKey': ['visit_id'],
+}
+
+
+class TestSetUpTDRTablesFromSchema:
+    dataset_id = 'fake_dataset_id'
+
+    def _run(self, tdr):
+        return SetUpTDRTablesFromSchema(tdr=tdr, dataset_id=self.dataset_id, tdr_schema=PROVIDED_SCHEMA).run()
+
+    def test_creates_every_missing_table_then_relationships(self):
+        tdr = MagicMock()
+        new_note = {'name': 'note', 'columns': [_tdr_column('note_id', 'int64')]}
+        after_tables = [EXISTING_PERSON, EXISTING_VISIT_DIFFERENT, new_note]
+        tdr.get_dataset_info.side_effect = [_dataset_info([EXISTING_PERSON]), _dataset_info(after_tables)]
+
+        result = self._run(tdr)
+
+        assert result.created_tables == ['visit', 'note']
+        assert result.added_relationships == ['visit_person']
+        assert result.table_differences == {}
+        tables_call, relationships_call = tdr.update_dataset_schema.call_args_list
+        created = tables_call.kwargs['tables_to_add']
+        assert [table['name'] for table in created] == ['visit', 'note']
+        assert created[0]['columns'][0] == _tdr_column('visit_id', 'int64')
+        assert relationships_call.kwargs['relationships_to_add'] == PROVIDED_SCHEMA['relationships']
+        assert set(result.dataset_tables) == {'person', 'visit', 'note'}
+        assert result.schema_info_for_ingest('note') == {'note_id': _tdr_column('note_id', 'int64')}
+
+    def test_existing_tables_are_not_changed_and_differences_are_returned(self):
+        tdr = MagicMock()
+        existing_note = {'name': 'note', 'columns': [_tdr_column('note_id', 'int64')]}
+        existing = [EXISTING_PERSON, EXISTING_VISIT_DIFFERENT, existing_note]
+        relationship = dict(PROVIDED_SCHEMA['relationships'][0])
+        tdr.get_dataset_info.return_value = _dataset_info(existing, relationships=[relationship])
+
+        result = self._run(tdr)
+
+        tdr.update_dataset_schema.assert_not_called()
+        assert result.created_tables == []
+        assert result.added_relationships == []
+        assert result.table_differences == {
+            'visit': [
+                "column 'visit_id' has datatype=int64 in the provided schema but datatype=string in the dataset table"
+            ]
+        }
+
+    def test_invalid_relationship_changes_nothing(self):
+        tdr = MagicMock()
+        tdr.get_dataset_info.return_value = _dataset_info([])
+        schema = {
+            'tables': PROVIDED_SCHEMA['tables'],
+            'relationships': [
+                {'name': 'bad', 'from': {'table': 'visit', 'column': 'nope'}, 'to': {'table': 'gone', 'column': 'x'}}
+            ],
+        }
+        with pytest.raises(TDRSchemaValidationError) as e:
+            SetUpTDRTablesFromSchema(tdr=tdr, dataset_id=self.dataset_id, tdr_schema=schema).run()
+        assert "uses column 'nope', which is not in table 'visit'" in str(e.value)
+        assert "uses table 'gone', which is not in the provided schema or the dataset" in str(e.value)
+        tdr.update_dataset_schema.assert_not_called()
+
+    def test_invalid_schema_changes_nothing(self):
+        tdr = MagicMock()
+        with pytest.raises(TDRSchemaValidationError):
+            SetUpTDRTablesFromSchema(tdr=tdr, dataset_id=self.dataset_id, tdr_schema={'nope': []}).run()
+        tdr.get_dataset_info.assert_not_called()
+        tdr.update_dataset_schema.assert_not_called()

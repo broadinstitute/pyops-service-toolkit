@@ -1,3 +1,4 @@
+import json
 import pytest
 import responses
 from unittest.mock import MagicMock, patch
@@ -205,3 +206,94 @@ class TestBatchIngest:
         with pytest.raises(SystemExit):
             self._run_and_capture_batches(self._batch_ingest(rows(), batch_size=2, test_ingest=True))
         assert pulled == [0, 1]
+
+
+class TestReformatWithSchemaInfo:
+    """Values are cast to the schema's types without changing them, and files are only ingested for file columns"""
+
+    @staticmethod
+    def _reformat(rows, schema_info):
+        from ops_utils.tdr_utils.tdr_ingest_utils import ReformatMetricsForIngest
+        reformatted = ReformatMetricsForIngest(ingest_metadata=rows, schema_info=schema_info).run()
+        for row in reformatted:
+            row.pop("last_modified_date")
+        return reformatted
+
+    def test_values_are_cast_to_their_column_types(self):
+        schema_info = {
+            "n": {"datatype": "int64", "array_of": False},
+            "flag": {"datatype": "boolean", "array_of": False},
+            "tags": {"datatype": "string", "array_of": True},
+            "day": {"datatype": "date", "array_of": False},
+        }
+        rows = [{"id": "a", "n": "3", "flag": "false", "tags": ["x", "y"], "day": "2024-01-31T00:00:00"}]
+        assert self._reformat(rows, schema_info) == [
+            {"id": "a", "n": 3, "flag": False, "tags": ["x", "y"], "day": "2024-01-31"}
+        ]
+
+    def test_gs_paths_are_only_ingested_as_files_in_file_columns(self):
+        schema_info = {
+            "cram": {"datatype": "fileref", "array_of": False},
+            "path_as_text": {"datatype": "string", "array_of": False},
+        }
+        rows = [{"cram": "gs://bucket/a.cram", "path_as_text": "gs://bucket/b.txt", "other": "gs://bucket/c.txt"}]
+        reformatted = self._reformat(rows, schema_info)[0]
+        assert reformatted["cram"] == {"sourcePath": "gs://bucket/a.cram", "targetPath": "/a.cram"}
+        assert reformatted["path_as_text"] == "gs://bucket/b.txt"
+        # a column not in the schema keeps the old behaviour
+        assert reformatted["other"] == {"sourcePath": "gs://bucket/c.txt", "targetPath": "/c.txt"}
+
+    def test_row_with_value_that_cannot_be_cast_is_left_out(self):
+        schema_info = {"n": {"datatype": "int64", "array_of": False}}
+        assert self._reformat([{"id": "a", "n": "3.5"}, {"id": "b", "n": "4"}], schema_info) == [{"id": "b", "n": 4}]
+
+
+class TestLastModifiedDate:
+    @staticmethod
+    def _reformat(rows, schema_info=None):
+        from ops_utils.tdr_utils.tdr_ingest_utils import ReformatMetricsForIngest
+        return ReformatMetricsForIngest(ingest_metadata=rows, schema_info=schema_info).run()
+
+    def test_always_set_when_schema_does_not_have_it(self):
+        row = self._reformat([{"id": "a", "last_modified_date": "2020-01-01"}])[0]
+        assert row["last_modified_date"] != "2020-01-01"
+        assert "T" in row["last_modified_date"]
+
+    def test_value_in_row_is_kept_when_schema_has_the_column(self):
+        schema_info = {"last_modified_date": {"datatype": "date", "array_of": False}}
+        row = self._reformat([{"id": "a", "last_modified_date": "2020-01-01"}], schema_info)[0]
+        assert row["last_modified_date"] == "2020-01-01"
+
+    def test_set_to_fit_a_date_column(self):
+        schema_info = {"last_modified_date": {"datatype": "date", "array_of": False}}
+        row = self._reformat([{"id": "a"}], schema_info)[0]
+        assert len(row["last_modified_date"]) == len("2024-01-31")
+
+
+class TestUpdateStrategy:
+    """TDR only recognises lowercase append/replace/merge, and treats anything else as append without an error"""
+
+    @pytest.mark.parametrize("given,sent", [
+        ("REPLACE", "replace"), ("replace", "replace"), (" Append ", "append"), ("MERGE", "merge"),
+        ("UPDATE", "merge"), ("update", "merge"),
+    ])
+    def test_strategy_is_sent_as_tdr_expects(self, given, sent):
+        from ops_utils.tdr_utils.tdr_ingest_utils import StartAndMonitorIngest
+        ingest = StartAndMonitorIngest(
+            tdr=MagicMock(), ingest_records=[{"id": "a"}], target_table_name="tbl", dataset_id=TEST_DATASET_ID,
+            load_tag="tag", bulk_mode=False, update_strategy=given, waiting_time_to_poll=1
+        )
+        assert json.loads(ingest._create_ingest_dataset_request())["updateStrategy"] == sent
+
+    def test_batch_ingest_sends_normalized_strategy(self):
+        sent = []
+        with patch("ops_utils.tdr_utils.tdr_ingest_utils.StartAndMonitorIngest") as start_and_monitor:
+            start_and_monitor.side_effect = lambda **kw: MagicMock(run=lambda: sent.append(kw["update_strategy"]))
+            TestBatchIngest._batch_ingest([{"id": "a"}], update_strategy="REPLACE").run()
+        assert sent == ["replace"]
+
+    def test_unsupported_strategy_fails_before_anything_is_ingested(self):
+        with patch("ops_utils.tdr_utils.tdr_ingest_utils.StartAndMonitorIngest") as start_and_monitor:
+            with pytest.raises(ValueError, match="'upsert' is not supported by TDR"):
+                TestBatchIngest._batch_ingest([{"id": "a"}], update_strategy="upsert").run()
+        start_and_monitor.assert_not_called()
