@@ -8,12 +8,12 @@ from datetime import datetime
 import itertools
 import math
 from typing import Optional, Any, Iterable, Union
-from dateutil import parser
 
 from ..vars import ARG_DEFAULTS
 
 from .tdr_api_utils import TDR, FilterOutSampleIdsAlreadyInDataset
 from .tdr_job_utils import MonitorTDRJob
+from .tdr_schema_validation_utils import cast_value_to_tdr_column
 from ..terra_util import TerraWorkspace
 
 
@@ -60,8 +60,10 @@ class BatchIngest:
             create_file_uuid_dict_for_ingest_for_experimental_self_hosted_dataset. A dictionary mapping
             source file paths to UUIDs. If used will make ingest much quicker since no ingest
             or look up of file needed. Defaults to None.
-        - schema_info (dict, optional): Schema information for the tables. Validates ingest data matches up
-                with schema info. Defaults to None.
+        - schema_info (dict, optional): The target table's columns, as column name to column definition (e.g.
+                `{"sample_id": {"datatype": "string", "array_of": False}}`). Values are cast to their column's type
+                where that does not change them, gs:// paths are only ingested as files in fileref columns, and rows
+                with values that cannot be cast are left out. Defaults to None.
         - skip_reformat (bool, optional): Flag indicating if reformatting should be skipped. Defaults to `False`.
         """
         self.ingest_metadata: Union[list[dict], Iterable[dict]] = (
@@ -300,7 +302,8 @@ class ReformatMetricsForIngest:
             create_file_uuid_dict_for_ingest_for_experimental_self_hosted_dataset. A dictionary mapping
             source file paths to UUIDs. If used will make ingest much quicker since no ingest
             or look up of file needed. Defaults to None.
-        - schema_info (dict, optional): Schema information for the tables. Defaults to None.
+        - schema_info (dict, optional): The target table's columns, as column name to column definition. See
+                `BatchIngest`. Defaults to None.
         """
         self.ingest_metadata = ingest_metadata
         """@private"""
@@ -373,61 +376,56 @@ class ReformatMetricsForIngest:
                 return source_dest_mapping, valid
         return column_value, valid
 
-    def _validate_and_update_column_for_schema(self, column_name: str, column_value: Any) -> tuple[str, bool]:
+    def _validate_and_update_column_for_schema(self, column_name: str, column_value: Any) -> tuple[Any, bool]:
         """
-        Check if column matches what schema expects and attempt to update if not. Changes to string at the end.
+        Cast a value to the type its column has in `schema_info`, if the column is there.
+
+        Only casts that do not change the value are made (see
+        `ops_utils.tdr_utils.tdr_schema_validation_utils.cast_value_to_tdr_column`). Columns not in `schema_info`
+        are returned unchanged.
 
         Args:
             column_name (str): The name of the column.
             column_value (Any): The value of the column.
 
         Returns:
-            tuple[str, bool]: The validated and updated column value and a validity flag.
+            tuple[Any, bool]: The (possibly cast) value, and whether it is valid for the column.
         """
-        valid = True
-        if self.schema_info:
-            if column_name in self.schema_info.keys():
-                expected_data_type = self.schema_info[column_name]["datatype"]
-                if expected_data_type == "string" and not isinstance(column_value, str):
-                    try:
-                        column_value = str(column_value)
-                    except ValueError:
-                        logging.warning(f"Column {column_name} with value {column_value} is not a string")
-                        valid = False
-                if expected_data_type in ["int64", "integer"] and not isinstance(column_value, int):
-                    try:
-                        column_value = int(column_value)
-                    except ValueError:
-                        logging.warning(f"Column {column_name} with value {column_value} is not an integer")
-                        valid = False
-                if expected_data_type == "float64" and not isinstance(column_value, float):
-                    try:
-                        column_value = float(column_value)
-                    except ValueError:
-                        logging.warning(f"Column {column_name} with value {column_value} is not a float")
-                        valid = False
-                if expected_data_type == "boolean" and not isinstance(column_value, bool):
-                    try:
-                        column_value = bool(column_value)
-                    except ValueError:
-                        logging.warning(f"Column {column_name} with value {column_value} is not a boolean")
-                        valid = False
-                if expected_data_type in ["datetime", "date", "time"] and not isinstance(column_value, datetime):
-                    try:
-                        column_value = parser.parse(column_value)
-                    except ValueError:
-                        logging.warning(f"Column {column_name} with value {column_value} is not a datetime")
-                        valid = False
-                if expected_data_type == "array" and not isinstance(column_value, list):
-                    valid = False
-                    logging.warning(f"Column {column_name} with value {column_value} is not a list")
-                if expected_data_type == "bytes" and not isinstance(column_value, bytes):
-                    valid = False
-                    logging.warning(f"Column {column_name} with value {column_value} is not bytes")
-                if expected_data_type == "fileref" and not column_value.startswith(self.file_prefix):
-                    valid = False
-                    logging.warning(f"Column {column_name} with value {column_value} is not a file path")
-        return str(column_value), valid
+        if not self.schema_info or column_name not in self.schema_info:
+            return column_value, True
+        try:
+            return cast_value_to_tdr_column(column_value, self.schema_info[column_name]), True
+        except ValueError as e:
+            logging.warning(
+                f"Column {column_name} with value {column_value} does not match its schema "
+                f"({self.schema_info[column_name].get('datatype')}): {e}"
+            )
+            return column_value, False
+
+    def _is_file_column(self, column_name: str) -> bool:
+        """Whether gs:// paths in a column should be ingested as files: always, unless the schema says otherwise."""
+        if self.schema_info and column_name in self.schema_info:
+            return self.schema_info[column_name].get("datatype") in ("fileref", "dirref")
+        return True
+
+    def _add_last_modified_date(self, reformatted_dict: dict) -> None:
+        """
+        Set last_modified_date to now.
+
+        If schema_info has a last_modified_date column, a value already in the row is kept, and the time is written
+        to fit the column (just the date for a date column). Otherwise it is always set as a UTC date and time.
+        """
+        now = datetime.now(tz=pytz.UTC)
+        column = (self.schema_info or {}).get("last_modified_date")
+        if column is None:
+            reformatted_dict["last_modified_date"] = now.strftime("%Y-%m-%dT%H:%M:%S")
+            return
+        if reformatted_dict.get("last_modified_date") not in (None, ""):
+            return
+        if column.get("datatype") == "date":
+            reformatted_dict["last_modified_date"] = now.date().isoformat()
+        else:
+            reformatted_dict["last_modified_date"] = now.strftime("%Y-%m-%dT%H:%M:%S")
 
     def _reformat_metric(self, row_dict: dict) -> Optional[dict]:
         """
@@ -447,7 +445,12 @@ class ReformatMetricsForIngest:
                     value, valid = self._validate_and_update_column_for_schema(key, value)
                     if not valid:
                         row_valid = False
-                if isinstance(value, list):
+                    if value is None:
+                        continue
+                if not self._is_file_column(key):
+                    # e.g. a gs:// path in a string column is kept as a string rather than ingested as a file
+                    reformatted_dict[key] = value
+                elif isinstance(value, list):
                     updated_value_list = []
                     for item in value:
                         update_value, valid = self._check_and_format_file_path(item)
@@ -460,7 +463,7 @@ class ReformatMetricsForIngest:
                     reformatted_dict[key] = update_value
                     if not valid:
                         row_valid = False
-        reformatted_dict["last_modified_date"] = datetime.now(tz=pytz.UTC).strftime("%Y-%m-%dT%H:%M:%S")  # type: ignore[assignment] # noqa: E501
+        self._add_last_modified_date(reformatted_dict)
         if row_valid:
             return reformatted_dict
         else:
