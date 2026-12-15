@@ -351,7 +351,9 @@ def _cast_date(value: Any) -> str:
     else:
         raise ValueError(f"a {type(value).__name__} cannot be made a date")
     if isinstance(parsed, datetime):
-        if parsed.time() != time(0, 0) or parsed.tzinfo is not None:
+        if parsed.tzinfo is not None:
+            raise ValueError("it has a time zone, which a date column cannot hold")
+        if parsed.time() != time(0, 0):
             raise ValueError("it has a time of day, which would be lost in a date column")
         return parsed.date().isoformat()
     return parsed.isoformat()

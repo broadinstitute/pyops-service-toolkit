@@ -205,6 +205,8 @@ class TestCastValueToTdrColumn:
         (2, "boolean", "expected true/false"),
         ("31/01/2024", "date", "expected a date"),
         ("2024-01-31T13:45:00", "date", "time of day"),
+        ("2024-01-31T00:00:00Z", "date", "time zone"),
+        ("2024-01-31T13:45:00+02:00", "date", "time zone"),
         ("2024-01-31T13:45:00+02:00", "datetime", "time zone"),
         ("noon", "time", "expected a time"),
         ("/local/file.cram", "fileref", "gs:// path"),
