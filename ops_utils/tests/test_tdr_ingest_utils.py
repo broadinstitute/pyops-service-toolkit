@@ -1,3 +1,4 @@
+import json
 import pytest
 import responses
 from unittest.mock import MagicMock, patch
@@ -267,3 +268,32 @@ class TestLastModifiedDate:
         schema_info = {"last_modified_date": {"datatype": "date", "array_of": False}}
         row = self._reformat([{"id": "a"}], schema_info)[0]
         assert len(row["last_modified_date"]) == len("2024-01-31")
+
+
+class TestUpdateStrategy:
+    """TDR only recognises lowercase append/replace/merge, and treats anything else as append without an error"""
+
+    @pytest.mark.parametrize("given,sent", [
+        ("REPLACE", "replace"), ("replace", "replace"), (" Append ", "append"), ("MERGE", "merge"),
+        ("UPDATE", "merge"), ("update", "merge"),
+    ])
+    def test_strategy_is_sent_as_tdr_expects(self, given, sent):
+        from ops_utils.tdr_utils.tdr_ingest_utils import StartAndMonitorIngest
+        ingest = StartAndMonitorIngest(
+            tdr=MagicMock(), ingest_records=[{"id": "a"}], target_table_name="tbl", dataset_id=TEST_DATASET_ID,
+            load_tag="tag", bulk_mode=False, update_strategy=given, waiting_time_to_poll=1
+        )
+        assert json.loads(ingest._create_ingest_dataset_request())["updateStrategy"] == sent
+
+    def test_batch_ingest_sends_normalized_strategy(self):
+        sent = []
+        with patch("ops_utils.tdr_utils.tdr_ingest_utils.StartAndMonitorIngest") as start_and_monitor:
+            start_and_monitor.side_effect = lambda **kw: MagicMock(run=lambda: sent.append(kw["update_strategy"]))
+            TestBatchIngest._batch_ingest([{"id": "a"}], update_strategy="REPLACE").run()
+        assert sent == ["replace"]
+
+    def test_unsupported_strategy_fails_before_anything_is_ingested(self):
+        with patch("ops_utils.tdr_utils.tdr_ingest_utils.StartAndMonitorIngest") as start_and_monitor:
+            with pytest.raises(ValueError, match="'upsert' is not supported by TDR"):
+                TestBatchIngest._batch_ingest([{"id": "a"}], update_strategy="upsert").run()
+        start_and_monitor.assert_not_called()

@@ -17,6 +17,35 @@ from .tdr_schema_validation_utils import cast_value_to_tdr_column
 from ..terra_util import TerraWorkspace
 
 
+TDR_UPDATE_STRATEGIES = {"append": "append", "replace": "replace", "merge": "merge", "update": "merge"}
+"""@private"""
+
+
+def normalize_update_strategy(update_strategy: str) -> str:
+    """
+    Convert an update strategy to the value TDR expects.
+
+    TDR only recognises lowercase `append`, `replace` and `merge`. Anything else (including `REPLACE` in uppercase)
+    is not rejected by TDR but treated as `append`, so rows are added instead of replaced. `UPDATE` (as offered by
+    some workflows) is TDR's `merge`.
+
+    **Args:**
+    - update_strategy (str): The strategy, in any case: `append`, `replace`, `merge` or `update`.
+
+    **Returns:**
+    - str: `append`, `replace` or `merge`.
+
+    **Raises:**
+    - ValueError: If the strategy is not one TDR supports.
+    """
+    normalized = TDR_UPDATE_STRATEGIES.get(str(update_strategy).strip().lower())
+    if normalized is None:
+        raise ValueError(
+            f"Update strategy '{update_strategy}' is not supported by TDR. Use append, replace, or merge (update)"
+        )
+    return normalized
+
+
 class BatchIngest:
     """A class to handle batch ingestion of metadata into TDR (Terra Data Repository)."""
 
@@ -50,7 +79,8 @@ class BatchIngest:
         - dataset_id (str): The ID of the dataset.
         - batch_size (int): The size of each batch for ingestion.
         - bulk_mode (bool): Flag indicating if bulk mode should be used.
-        - update_strategy (str, optional): The strategy for updating existing records. Defaults to `replace`.
+        - update_strategy (str, optional): The strategy for updating existing records: `append`, `replace` or
+                `merge` (`update` is the same as `merge`), in any case. Defaults to `replace`.
         - waiting_time_to_poll (int, optional): The time to wait between polling for job status. Defaults to `90`.
         - test_ingest (bool, optional): Flag indicating if only the first batch should be
                 ingested for testing. Defaults to `False`.
@@ -80,7 +110,8 @@ class BatchIngest:
         """@private"""
         self.batch_size = int(batch_size)
         """@private"""
-        self.update_strategy = update_strategy
+        # Checked here so an unsupported strategy fails before any batch is ingested
+        self.update_strategy = normalize_update_strategy(update_strategy)
         """@private"""
         self.bulk_mode = bulk_mode
         """@private"""
@@ -234,7 +265,7 @@ class StartAndMonitorIngest:
         """@private"""
         self.bulk_mode = bulk_mode
         """@private"""
-        self.update_strategy = update_strategy
+        self.update_strategy = normalize_update_strategy(update_strategy)
         """@private"""
         self.waiting_time_to_poll = waiting_time_to_poll
         """@private"""
